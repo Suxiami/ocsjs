@@ -1,5 +1,39 @@
 # Changelog
 
+## [5.7.1](https://github.com/ocsjs/ocsjs/compare/5.7.0...5.7.1) (2026-12-01)
+
+
+### 🐛 问题修复
+
+* 修复展示AI教学中心无法自动下一节、同时适配带锁小节、增加AI教学中心倍速支持 ([8be824c](https://github.com/ocsjs/ocsjs/commit/8be824c2de8a9c714ed7e84080c4c256c7436d56))
+* 修复智慧职教职教云的数据获取失败问题 ([f8149b6](https://github.com/ocsjs/ocsjs/commit/f8149b64395011b71766ad337cb8c636b59dd559))
+
+
+### ⚡ 优化改进
+
+* 修复最新雨课堂无法自动答题的BUG ([c4c72ad](https://github.com/ocsjs/ocsjs/commit/c4c72adc32255b9a28d356f39d0c3b4131be3605))
+
+## [5.7.0](https://github.com/ocsjs/ocsjs/compare/5.6.8...5.7.0) (2026-11-30)
+
+
+### ✨ 新功能
+
+* 增加弹窗队列功能，防止弹窗频繁跳出 ([cab20c1](https://github.com/ocsjs/ocsjs/commit/cab20c170755e685ce8075df4749c83eb218ba7f))
+* 增加高级设置手动重置功能，防止小白误改 ([974c81e](https://github.com/ocsjs/ocsjs/commit/974c81e9ed63fdd909856b1ca113873eab160d42))
+* 适配超星共用选项题 ([099f9be](https://github.com/ocsjs/ocsjs/commit/099f9be21d38c901064f7fa90c46e0b45081e0a6))
+
+
+### 🐛 问题修复
+
+* 修复多选题同分并列消歧漏选问题 ([637841b](https://github.com/ocsjs/ocsjs/commit/637841bd3ee01db4cc465e78fd652c33ab5bc025))
+
+
+### ⚡ 优化改进
+
+* 优化匹配算法，增加全部标点的严格归一化的"逐级收窄“算法 ([fdc9fef](https://github.com/ocsjs/ocsjs/commit/fdc9fef0ad334bca42fbd95b77a3a4e507c9d912))
+* 优化积分课列表界面自动学习功能 ([0cf52ad](https://github.com/ocsjs/ocsjs/commit/0cf52ada11679e609207ae6f0ea1efb08aaf5138))
+* 修复CI构建报错 ([36d4d09](https://github.com/ocsjs/ocsjs/commit/36d4d09cd474a92af0ae11cfdca416769969ffc4))
+
 ## [5.6.8](https://github.com/ocsjs/ocsjs/compare/5.6.7...5.6.8) (2026-11-26)
 
 
