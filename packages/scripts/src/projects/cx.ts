@@ -10,7 +10,8 @@ import {
 	domSearch,
 	domSearchAll,
 	SearchInformation,
-	getOrderByChar
+	getOrderByChar,
+	WorkContext
 } from '@ocsjs/core';
 import { crackFont, collectChars, decryptElements, extractFontFromStyle, loadRefTable } from '../utils/font-decrypt';
 import { $modal, h, $store, MessageElement, Project, Script, $qs, $gm, $qsa, $ui, cors, $message } from 'easy-us';
@@ -73,7 +74,7 @@ const state = {
 	}
 };
 
-type VideoQuizStrategy = 'random' | 'ignore';
+type VideoQuizStrategy = 'random' | 'ignore' | 'normal';
 
 type Attachment = {
 	/** 只有当 module 为 音视频（并且已经播放完成）时才会有这个属性 */
@@ -123,6 +124,7 @@ export const CXProject = Project.create({
 		'zhihui-yun.com',
 		'cqie.cn',
 		'ccqmxx.com',
+		'ccqmxx.cn',
 		'jxgmxy.com',
 		'jnzyjsxy.cn',
 		'smjyxy.cn',
@@ -239,11 +241,14 @@ export const CXProject = Project.create({
 					tag: 'select',
 					options: [
 						['random', '随机答题'],
-						['ignore', '忽略']
+						['ignore', '忽略'],
+						['normal', '自动答题（实验性）']
 					],
 					attrs: {
-						title:
-							'视频有时在学习过程中会弹出题目，这个好像并不计算在分数内，所以可以忽略，视频可以正常观看，这里提供几个方法处理题目'
+						title: [
+							'- 随机答题：默认，大部分用户不需要理会视频题目，正常播放视频完成后会自动跳转',
+							'- 自动答题：（实验性）通过全局题库匹配视频内弹题，未匹配或题型不支持时尝试随机答题。当前此功能可能不稳定，如遇到弹题卡住或视频无法继续播放，请切换为随机答题或忽略并手动作答'
+						].join('\n')
 					},
 					defaultValue: 'random' as VideoQuizStrategy
 				},
@@ -493,7 +498,8 @@ export const CXProject = Project.create({
 			matches: [
 				['任务列表首页', '/page/active/stuActiveList'],
 				// 随堂练习域名一般为 mobilelearn.chaoxing.com
-				['随堂练习页面', '/page/quiz/stu/answerQuestion2']
+				['随堂练习页面', '/page/quiz/stu/answerQuestion2'],
+				['随堂练习页面', 'page/quiz/stu/answerQuestion']
 			],
 			namespace: 'cx.new.mobilelearn',
 			configs: { notes: workNotes },
@@ -1666,6 +1672,7 @@ const CXAnalyses = {
 	},
 	/** 是否为闯关模式，并且当前章节卡在最后一个待完成的任务点 */
 	async isStuckInBreakingMode() {
+		const BREAKING_RETRY_COUNT = 3;
 		if (this.isInSpecialMode()) {
 			const chapter = top?.document ? $qs(top.document, '.posCatalog_active') : undefined;
 			if (chapter) {
@@ -1674,13 +1681,14 @@ const CXAnalyses = {
 					// 超星好像会重绘组件，导致无法绑定属性到元素中，所以这里使用页面全局变量存储
 					const counter = (await $store.getTab('chapter_counter')) || Object.create({});
 					let count = Reflect.get(counter, id);
-					count = count ? count + 1 : 1;
-					Reflect.set(counter, id, count);
+					count = count || 1;
 
 					let res = false;
-					if (count >= 3) {
+					if (count >= BREAKING_RETRY_COUNT) {
 						Reflect.set(counter, id, 1);
 						res = true;
+					} else {
+						Reflect.set(counter, id, count + 1);
 					}
 					await $store.setTab('chapter_counter', counter);
 					return res;
@@ -1939,12 +1947,18 @@ export async function study(opts: typeof CXProject.scripts.study.cfg) {
 				'1.👉 手动完成章节测试，然后手动点击下一章',
 				'2.🌐 题库方面： 尽量开启带有AI搜题功能的题库',
 				'3.⚙️ 设置推荐：',
-				$ui.notes([' 全局设置-提交率：强制提交', ' 全局设置-随机答题：开启', ' 全局设置-随机填空：开启'])
-			]),
+				$ui.notes([
+					' 学习设置-倍速：1x',
+					' 全局设置-提交率：强制提交',
+					' 全局设置-随机答题：开启',
+					' 全局设置-随机填空：开启'
+				])
+			]).outerHTML,
 			maskCloseable: true,
 			cancelButtonText: '我自己设置',
 			confirmButtonText: '自动应用推荐的设置',
 			onConfirm() {
+				CXProject.scripts.study.cfg.playbackRate = 1;
 				CommonProject.scripts.settings.cfg.upload = 'force';
 				CommonProject.scripts.settings.cfg['randomWork-choice'] = true;
 				CommonProject.scripts.settings.cfg['randomWork-complete'] = true;
@@ -2258,6 +2272,196 @@ export function fixedVideoProgress() {
 	}
 }
 
+function getVideoQuizSubmit(doc: Document) {
+	const submit = doc.querySelector<HTMLElement>('#video .ans-videoquiz #videoquiz-submit');
+	if (
+		submit?.getClientRects().length &&
+		submit.ownerDocument.defaultView?.getComputedStyle(submit).visibility === 'visible'
+	) {
+		return submit;
+	}
+	return undefined;
+}
+
+async function answerVideoQuiz(submit: HTMLElement, handled: Set<string>, isCurrent: () => boolean) {
+	const root = submit.closest<HTMLElement>('.ans-videoquiz');
+	if (!root) return;
+	const options = $qsa<HTMLLabelElement>(root, '.ans-videoquiz-opt label');
+	const inputs = options.map((option) => option.control);
+	const inputType = inputs[0]?.getAttribute('type')?.toLowerCase();
+	// 题干精确提取：克隆剔除法会把 .tkTopic_title（题型）与 .tkTopic_oper 操作区
+	// （“提交中/继续/回答正确/回答错误/回看”）混入题干导致题库搜不到，实测 HTML 验证后改用 .tkItem_title
+	const titleElement = root.querySelector<HTMLElement>('.tkItem_title');
+	let title: { text: string; images: string[] };
+	if (titleElement) {
+		title = extractTextWithImages(titleElement);
+	} else {
+		// 兜底：剔除题型与操作区后再提取
+		const titleNode = root.cloneNode(true) as HTMLElement;
+		titleNode
+			.querySelectorAll('.tkTopic_title, .tkTopic_oper, .ans-videoquiz-opt, button, input')
+			.forEach((node) => node.remove());
+		title = extractTextWithImages(titleNode);
+	}
+	const optionContents = options.map((option) => extractTextWithImages(option));
+	const optionTexts = optionContents.map(({ text }) => text);
+	const key = JSON.stringify([title.text, optionTexts]);
+	if (handled.has(key)) return;
+
+	const randomOption = (choices: HTMLLabelElement[]) => choices[Math.floor(Math.random() * choices.length)];
+	const submitAvailable = () => isCurrent() && !submit.matches(':disabled, [aria-disabled="true"]');
+	const answerRandomly = () => {
+		if (!submitAvailable()) return;
+		const choices = options.filter(
+			(option, index) =>
+				option.isConnected &&
+				option.getClientRects().length &&
+				!option.matches('[aria-disabled="true"]') &&
+				!inputs[index]?.matches(':disabled, [aria-disabled="true"]')
+		);
+		const option = randomOption(choices);
+		if (!option) {
+			$message.warn('当前视频题没有可随机选择的选项，请手动作答。');
+			return;
+		}
+		if (!(option.control as HTMLInputElement | null)?.checked) option.click();
+		if (submitAvailable()) submit.click();
+	};
+
+	if (
+		!title.text ||
+		options.length < 2 ||
+		new Set(optionTexts).size !== options.length ||
+		(inputType !== 'radio' && inputType !== 'checkbox') ||
+		!inputs.every(
+			(input): input is HTMLInputElement =>
+				input?.tagName === 'INPUT' &&
+				(input as HTMLInputElement).type === inputType &&
+				!(input as HTMLInputElement).disabled
+		)
+	) {
+		// 已采取随机作答动作，标记处理避免反复触发
+		handled.add(key);
+		answerRandomly();
+		return;
+	}
+	const { answererWrappers, period, answerSeparators } = CommonProject.scripts.settings.methods.getWorkOptions();
+	if (!answererWrappers.length) {
+		handled.add(key);
+		answerRandomly();
+		return;
+	}
+	const type = inputType === 'checkbox' ? 'multiple' : 'single';
+	const ctx: WorkContext<{ options: string }> = {
+		root,
+		elements: { options },
+		searchInfos: [],
+		type,
+		answerSeparators: answerSeparators.split(',').map((separator) => separator.trim())
+	};
+	const answerer = createCommonAnswerer({
+		titleTransform: () => title,
+		optionsTransform: () => ({
+			text: optionTexts.join('\n'),
+			images: optionContents.flatMap(({ images }) => images)
+		}),
+		answererWrappers,
+		period
+	});
+	const originalSelection = inputs.map((input) => input.checked);
+	ctx.searchInfos = await answerer(ctx.elements, ctx);
+	// 拿到搜索结果后再标记已处理：搜题失败（网络异常等）时下一次轮询仍可重试
+	handled.add(key);
+	if (!isCurrent()) return;
+	const selected = new Set<HTMLElement>();
+	const result = await createDefaultQuestionResolver(ctx, (_, index) => optionTexts[index])[type](
+		ctx.searchInfos,
+		options,
+		(_, __, option) => {
+			selected.add(option);
+		}
+	);
+	if (!isCurrent()) return;
+	if (
+		inputs.some(
+			(input, index) =>
+				!input.isConnected ||
+				input.disabled ||
+				options[index].control !== input ||
+				input.checked !== originalSelection[index]
+		)
+	)
+		return;
+	if (!result.finish || !selected.size) {
+		selected.clear();
+		selected.add(randomOption(options));
+	}
+	options.forEach((option, index) => {
+		if (inputs[index].checked !== selected.has(option) && (type === 'multiple' || selected.has(option))) option.click();
+	});
+	if (
+		submitAvailable() &&
+		inputs.every((input, index) => input.isConnected && input.checked === selected.has(options[index]))
+	) {
+		submit.click();
+		await handleVideoQuizResult(submit, isCurrent);
+	}
+}
+
+/**
+ * 处理视频弹题提交后的结果状态。
+ *
+ * 平台弹窗提交后不会自动关闭：答对显示 spanHas，答错显示 spanNot，
+ * 部分课程显示 spanNotBack（回答错误，需回看指定分钟数）。
+ * 若不做收尾，playFunction 会因弹窗仍在而拒绝恢复播放，导致视频卡死。
+ * 这里等待判分结果、点击“继续”关闭弹窗恢复播放，命中强制回看时提示用户。
+ */
+async function handleVideoQuizResult(submit: HTMLElement, isCurrent: () => boolean) {
+	const doc = submit.ownerDocument;
+	const visible = (id: string) => {
+		const el = doc.getElementById(id);
+		return (
+			!!el &&
+			el.getClientRects().length > 0 &&
+			el.ownerDocument.defaultView?.getComputedStyle(el).visibility === 'visible'
+		);
+	};
+
+	// 等待平台异步判分结果，最长 10 秒
+	const deadline = Date.now() + 10000;
+	let state: 'has' | 'not' | 'notBack' | '' = '';
+	while (Date.now() < deadline && isCurrent()) {
+		if (visible('spanNotBack')) {
+			state = 'notBack';
+			break;
+		}
+		if (visible('spanNot')) {
+			state = 'not';
+			break;
+		}
+		if (visible('spanHas')) {
+			state = 'has';
+			break;
+		}
+		await $.sleep(500);
+	}
+
+	if (state === 'has') {
+		$msgwc.success('视频题回答正确');
+	} else if (state === 'not') {
+		$msgwc.warn('视频题回答错误');
+	} else if (state === 'notBack') {
+		$msgwc.warn('视频题回答错误，平台要求回看后重试，请手动观看对应片段。');
+	}
+
+	// 点击“继续”关闭弹窗以恢复视频播放（答对答错都需关闭）
+	const continueBtn = doc.getElementById('videoquiz-continue');
+	if (isCurrent() && continueBtn && visible('videoquiz-continue')) {
+		continueBtn.click();
+		await $.sleep(1000);
+	}
+}
+
 /**
  * 任务点运行器
  */
@@ -2323,6 +2527,32 @@ const JobRunner = {
 		/**
 		 * 视频播放
 		 */
+		let quizInterval: ReturnType<typeof setInterval> | undefined;
+		let active = true;
+		let searching = false;
+		const handled = new Set<string>();
+		if (setting.videoQuizStrategy === 'normal') {
+			quizInterval = setInterval(async () => {
+				const submit = getVideoQuizSubmit(doc);
+				if (
+					!active ||
+					!media.isConnected ||
+					searching ||
+					!submit ||
+					submit.matches(':disabled, [aria-disabled="true"]')
+				)
+					return;
+				const isCurrent = () => active && media.isConnected && getVideoQuizSubmit(doc) === submit;
+				searching = true;
+				try {
+					await answerVideoQuiz(submit, handled, isCurrent);
+				} catch {
+					if (isCurrent()) $message.warn('视频题搜题失败，请手动作答。');
+				} finally {
+					searching = false;
+				}
+			}, 1000);
+		}
 		return new Promise<void>((resolve, reject) => {
 			// 检测视频
 			const reloadInterval = setInterval(() => {
@@ -2339,11 +2569,13 @@ const JobRunner = {
 			}, 3000);
 
 			const playFunction = async () => {
+				if (setting.videoQuizStrategy === 'normal' && getVideoQuizSubmit(doc)) return;
 				// 这里先判断，再检测，否则后续添加多个 await 会导致视频启动等待时间过长，导致用户误认为脚本失效
 				if (hasFaceRecognition()) await waitForFaceRecognition();
 				if (hasNewFaceRecognition()) await waitForNewFaceRecognition();
 				if (media.ended === false) {
 					await $.sleep(1000);
+					if (setting.videoQuizStrategy === 'normal' && getVideoQuizSubmit(doc)) return;
 					media.play();
 					media.playbackRate = playbackRate;
 				}
@@ -2372,6 +2604,9 @@ const JobRunner = {
 					})
 					.catch(reject);
 			}, 200);
+		}).finally(() => {
+			active = false;
+			clearInterval(quizInterval);
 		});
 	},
 	/**
